@@ -1,161 +1,167 @@
-import decimal
+"""Controller data parser for Stokercloud V2 API."""
 from enum import Enum
-
-
-class NotConnectedException(Exception):
-    pass
+from typing import Optional, Any
 
 
 class PowerState(Enum):
-    ON = 1
-    OFF = 0
-
-
-class Unit(Enum):
-    KWH = 'kwh'
-    PERCENT = '%'
-    DEGREE = 'deg'
-    KILO_GRAM = 'kg'
-    GRAM = 'g'
+    """Power state enum."""
+    ON = "ON"
+    OFF = "OFF"
 
 
 class State(Enum):
-    POWER = 'state_5'
-    HOT_WATER = 'state_7'
-    IGNITION_1 = 'state_2'
-    IGNITION_2 = 'state_4'
-    FAULT_IGNITION = 'state_13'
-    STOPPED_EXTCONTACT = 'state_24'
-    COMPRESSOR_CLEANING = 'state_43'
-    OFF = 'state_14'
+    """Controller state enum."""
+    HOT_WATER = "hot_water"
+    HEATING = "heating"
+    OFF = "off"
+    UNKNOWN = "unknown"
 
 
-STATE_BY_VALUE = {key.value: key for key in State}
+class Unit(Enum):
+    """Unit enum."""
+    DEGREE = "DEGREE"
+    KW = "KW"
+    KWH = "KWH"
+    KILO_GRAM = "KILO_GRAM"
+    GRAM = "GRAM"
+    PERCENT = "PERCENT"
+    METERSEC = "METERSEC"
+    M3HOUR = "M3HOUR"
 
 
 class Value:
-    def __init__(self, value, unit):
-        self.value = decimal.Decimal(value)
-        self.unit = unit
-
-    def __eq__(self, other):
-        if not isinstance(other, Value):
-            # don't attempt to compare against unrelated types
-            return NotImplemented
-
-        return self.value == other.value and self.unit == other.unit
-
+    """Represents a value with unit."""
+    
+    def __init__(self, value: Any, unit: str = None):
+        """Initialize value."""
+        self.value = value
+        self.unit = self._parse_unit(unit)
+    
+    def _parse_unit(self, unit_str: str) -> Optional[Unit]:
+        """Parse unit string to Unit enum."""
+        if not unit_str:
+            return None
+        
+        unit_map = {
+            "LNG_DEGREE": Unit.DEGREE,
+            "LNG_KW": Unit.KW,
+            "LNG_KWH": Unit.KWH,
+            "LNG_KG": Unit.KILO_GRAM,
+            "LNG_GRAM": Unit.GRAM,
+            "LNG_PERCENT": Unit.PERCENT,
+            "LNG_METERSEC": Unit.METERSEC,
+            "LNG_M3HOUR": Unit.M3HOUR,
+        }
+        return unit_map.get(unit_str)
+    
+    def __str__(self):
+        """String representation."""
+        return str(self.value)
+    
     def __repr__(self):
-        return "%s %s" % (self.value, self.unit)
+        """Repr."""
+        return f"Value({self.value}, {self.unit})"
 
-def get_from_list_by_key(lst, key, value):
-    for itm in lst:
-        if itm.get(key) == value:
-            return itm
 
 class ControllerData:
-    def __init__(self, data):
-        if data['notconnected'] != 0:
-            raise NotConnectedException("Furnace/boiler not connected to StokerCloud")
-        self.data = data
-
-    def get_sub_item(self, submenu, _id):
-        return get_from_list_by_key(self.data[submenu], 'id', _id)
-
-    @property
-    def alarm(self):
-        return {
-            0: PowerState.OFF,
-            1: PowerState.ON
-        }.get(self.data['miscdata'].get('alarm'))
-
-    @property
-    def running(self):
-        return {
-            0: PowerState.OFF,
-            1: PowerState.ON
-        }.get(self.data['miscdata'].get('running'))
-
-    @property
-    def serial_number(self):
-        return self.data['serial']
-
-    @property
-    def boiler_temperature_current(self):
-        return Value(self.get_sub_item('frontdata', 'boilertemp')['value'], Unit.DEGREE)
-
-    @property
-    def boiler_temperature_requested(self):
-        return Value(self.get_sub_item('frontdata', '-wantedboilertemp')['value'], Unit.DEGREE)
-
-    @property
-    def boiler_kwh(self):
-        return Value(self.get_sub_item('boilerdata', '5')['value'], Unit.KWH)
-
-    @property
-    def state(self):
-        return STATE_BY_VALUE.get(self.data['miscdata']['state']['value'])
-
-    @property
-    def hotwater_temperature_current(self):
-        return Value(self.get_sub_item('frontdata', 'dhw')['value'], Unit.DEGREE)
-
-    @property
-    def hotwater_temperature_requested(self):
-        return Value(self.get_sub_item('frontdata', 'dhwwanted')['value'], Unit.DEGREE)
-
-    @property
-    def consumption_total(self):
-        return Value(self.get_sub_item('hopperdata', '4')['value'], Unit.KILO_GRAM)
+    """Parsed controller data from V2 API."""
     
-    @property
-    def consumption_day(self):
-        return Value(self.get_sub_item('hopperdata', '3')['value'], Unit.KILO_GRAM)
-
-    @property
-    def hopper_distance(self):
-        return Value(self.data['miscdata']['hopperdistance'], Unit.PERCENT)
+    def __init__(self, raw_data: dict):
+        """Initialize with raw API data."""
+        self._raw_data = raw_data
+        self._parse_data()
     
-    @property
-    def output_percentage(self):
-        return Value(self.data['miscdata']['outputpct'], Unit.PERCENT)
-
-    @property
-    def boiler_photosensor(self):
-        return Value(self.get_sub_item('boilerdata', '6')['value'], Unit.PERCENT)
+    def _parse_data(self):
+        """Parse the raw API data."""
+        # Parse frontdata
+        frontdata = {item['id']: item for item in self._raw_data.get('frontdata', [])}
+        
+        # Boiler temperatures
+        self.boilertemp = self._create_value(frontdata.get('boilertemp'))
+        self.boiler_temperature_current = self.boilertemp  # Alias for compatibility
+        
+        self.wantedboilertemp = self._create_value(frontdata.get('-wantedboilertemp'))
+        self.boiler_temperature_requested = self.wantedboilertemp  # Alias
+        
+        # DHW (Domestic Hot Water)
+        self.dhw = self._create_value(frontdata.get('dhw'))
+        self.hotwater_temperature_current = self.dhw  # Alias
+        
+        self.dhwwanted = self._create_value(frontdata.get('dhwwanted'))
+        self.hotwater_temperature_requested = self.dhwwanted  # Alias
+        
+        # Hopper
+        self.hoppercontent = self._create_value(frontdata.get('hoppercontent'))
+        
+        # Reference values
+        self.refoxygen = self._create_value(frontdata.get('refoxygen'))
+        self.refair = self._create_value(frontdata.get('refair'))
+        
+        # Parse boilerdata
+        boilerdata = {item['id']: item for item in self._raw_data.get('boilerdata', [])}
+        self.boiler_kwh = self._create_value(boilerdata.get('5'))  # Power output
+        self.boiler_photosensor = self._create_value(boilerdata.get('6'))
+        
+        # Parse hopperdata
+        hopperdata = {item['id']: item for item in self._raw_data.get('hopperdata', [])}
+        self.consumption_total = self._create_value(hopperdata.get('4'))  # Total consumption
+        
+        # Parse miscdata
+        miscdata = self._raw_data.get('miscdata', {})
+        
+        # State
+        state_data = miscdata.get('state', {})
+        self.state = self._parse_state(state_data.get('value', ''))
+        
+        # Running and alarm status
+        self.running = PowerState.ON if miscdata.get('running') == 1 else PowerState.OFF
+        self.alarm = miscdata.get('alarm', 0) == 1
+        
+        # Output values
+        self.output_percentage = miscdata.get('outputpct', '0')
+        self.hopper_distance = miscdata.get('hopperdistance', '0')
+        
+        # Parse outputs
+        leftoutput = self._raw_data.get('leftoutput', {})
+        
+        # Output pump (output-2)
+        output_2 = leftoutput.get('output-2', {})
+        output_2_val = output_2.get('val', 'OFF')
+        self.output_pump = PowerState.ON if output_2_val == 'ON' else PowerState.OFF
+        
+        # Serial and alias
+        self.serial = self._raw_data.get('serial', '')
+        self.alias = self._raw_data.get('alias', '')
     
-    @property
-    def dhw_on(self):
-        return Value(self.data['leftoutput']['output-1']['val'], Unit(self.data['leftoutput']['output-1']['unit']))
-
-    @property
-    def dwh_pump(self):
-        return Value(self.data['leftoutput']['output-2']['val'], Unit(self.data['leftoutput']['output-2']['unit']))
-
-    @property
-    def output_3(self):
-        return Value(self.data['leftoutput']['output-3']['val'], Unit(self.data['leftoutput']['output-3']['unit']))
-
-    @property
-    def output_4(self):
-        return Value(self.data['leftoutput']['output-4']['val'], Unit(self.data['leftoutput']['output-4']['unit']))
-
-    @property
-    def output_5(self):
-        return Value(self.data['leftoutput']['output-5']['val'], Unit(self.data['leftoutput']['output-5']['unit']))
-
-    @property
-    def output_6(self):
-        return Value(self.data['leftoutput']['output-6']['val'], Unit(self.data['leftoutput']['output-6']['unit']))
-
-    @property
-    def compressor_percent(self):
-        return Value(self.data['leftoutput']['output-7']['val'], Unit(self.data['leftoutput']['output-7']['unit']))
-
-    @property
-    def output_8(self):
-        return Value(self.data['leftoutput']['output-8']['val'], Unit(self.data['leftoutput']['output-8']['unit']))
-
-    @property
-    def output_9(self):
-        return Value(self.data['leftoutput']['output-9']['val'], Unit(self.data['leftoutput']['output-9']['unit']))
+    def _create_value(self, item: Optional[dict]) -> Optional[Value]:
+        """Create a Value object from API item."""
+        if not item or item.get('value') is None:
+            return None
+        
+        value = item.get('value')
+        unit = item.get('unit')
+        
+        # Convert value to appropriate type
+        if isinstance(value, str):
+            try:
+                if '.' in value:
+                    value = float(value)
+                else:
+                    value = int(value)
+            except (ValueError, TypeError):
+                pass  # Keep as string
+        
+        return Value(value, unit)
+    
+    def _parse_state(self, state_str: str) -> State:
+        """Parse state string to State enum."""
+        # Map state strings to State enum
+        # You can expand this based on actual state values
+        state_map = {
+            'state_24': State.OFF,  # Example, adjust based on your needs
+        }
+        return state_map.get(state_str, State.UNKNOWN)
+    
+    def __repr__(self):
+        """Repr."""
+        return f"ControllerData(serial={self.serial}, alias={self.alias})"

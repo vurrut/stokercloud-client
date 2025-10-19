@@ -160,12 +160,16 @@ class ControllerData:
     
     def _parse_state(self, state_str: str) -> State:
         """Parse state string to State enum."""
-        # Map state strings to State enum
-        # You can expand this based on actual state values
-        state_map = {
-            'state_24': State.OFF,  # Example, adjust based on your needs
-        }
-        return state_map.get(state_str, State.UNKNOWN)
+        if not state_str:
+            return State.UNKNOWN
+        
+        # Try to find the State enum by its value
+        for state in State:
+            if state.value == state_str:
+                return state
+        
+        # If no match found, return UNKNOWN
+        return State.UNKNOWN
     
     def __repr__(self):
         """Repr."""

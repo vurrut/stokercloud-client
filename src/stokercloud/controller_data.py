@@ -11,9 +11,14 @@ class PowerState(Enum):
 
 class State(Enum):
     """Controller state enum."""
-    HOT_WATER = "hot_water"
-    HEATING = "heating"
-    OFF = "off"
+    POWER = 'state_5'
+    HOT_WATER = 'state_7'
+    IGNITION_1 = 'state_2'
+    IGNITION_2 = 'state_4'
+    FAULT_IGNITION = 'state_44'
+    STOPPED_EXTCONTACT = 'state_24'
+    WAIT_PREHEATING = 'state_0'
+    OFF = 'state_14'
     UNKNOWN = "unknown"
 
 

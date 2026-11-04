@@ -8,7 +8,7 @@ from .client import (
 )
 from .controller_data import STATE_LABELS, ControllerData, PowerState, State, Unit, Value
 
-__version__ = "3.1.0"
+__version__ = "3.1.1"
 
 __all__ = [
     "Client",

@@ -161,6 +161,13 @@ class FakeServer:
             return FakeResponse(DEMO)  # what the real server does
         if endpoint == "controllerdata2.php":
             return FakeResponse(SAMPLE)
+        if endpoint == "getstatus.php":
+            return FakeResponse({"date": "2026-11-04 18:43:14"})
+        if endpoint == "getconsumption.php":
+            return FakeResponse([
+                {"data": [[1793736000000, 2.483], [1793739600000, 0]], "label": "graph_consume"},
+                {"data": [[1793736000000, 0.5]], "label": "graph_consume setup_vvb"},
+            ])
         if endpoint == "getmenudata.php":
             return FakeResponse({"boiler.temp": {"min": 0, "max": 85, "factor": 1, "val": "70"}})
         if endpoint == "updatevalue.php":
@@ -262,3 +269,15 @@ def test_menu():
     client = Client("user", srv, password="secret")
     menu = run(client.async_get_menu("boiler"))
     assert menu["boiler.temp"]["max"] == 85
+
+
+def test_status_and_consumption():
+    srv = FakeServer()
+    client = Client("user", srv, password="secret")
+    assert run(client.async_get_status()) == "2026-11-04 18:43:14"
+    hist = run(client.async_get_consumption("hours"))
+    assert [kg for _, kg in hist] == [0.0, 2.483]  # newest first, total series only
+    assert hist[0][0].tzinfo is not None and hist[0][0].minute == 0
+    assert srv.calls[-1][2]["hours"] == 24
+    with pytest.raises(ValueError):
+        run(client.async_get_consumption("weeks"))

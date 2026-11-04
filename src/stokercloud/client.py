@@ -20,6 +20,7 @@ API notes (reverse engineered from the v16 web app):
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import logging
 from typing import Any, Optional
 
@@ -225,6 +226,59 @@ class Client:
             return data
 
         return await self._call("GET", "getmenudata.php", {"menu": menu}, check)
+
+    async def async_get_status(self) -> Optional[str]:
+        """Timestamp of the controller's latest data (``getstatus.php``).
+
+        Very cheap call: the web app polls it and only fetches the full data
+        when the value changes.
+        """
+
+        def check(data):
+            if _is_token_expired(data):
+                raise _TokenExpired
+            if not isinstance(data, dict):
+                raise StokerCloudConnectionError(f"Unexpected status: {str(data)[:200]}")
+            return data
+
+        data = await self._call("GET", "getstatus.php", {}, check)
+        return data.get("date")
+
+    async def async_get_consumption(self, period: str = "hours") -> list[tuple[datetime, float]]:
+        """Pellet consumption history in kg, newest first.
+
+        ``period`` is ``hours`` (last 24), ``days`` (last 24), ``months``
+        (last 12) or ``years`` (last 12); the server only accepts those counts.
+        Each item is ``(bucket start as aware UTC datetime, kg)``.
+        """
+        counts = {"hours": 24, "days": 24, "months": 12, "years": 12}
+        if period not in counts:
+            raise ValueError(f"Invalid period: {period}")
+        count = counts[period]
+
+        def check(data):
+            if _is_token_expired(data):
+                raise _TokenExpired
+            if data in ({}, []):
+                return []
+            if not isinstance(data, list):
+                raise StokerCloudConnectionError(f"Unexpected consumption data: {str(data)[:200]}")
+            return data
+
+        data = await self._call("GET", "getconsumption.php", {period: count}, check)
+        series = next(
+            (s for s in data if isinstance(s, dict) and s.get("label") == "graph_consume"),
+            data[0] if data and isinstance(data[0], dict) else {"data": []},
+        )
+        result: list[tuple[datetime, float]] = []
+        for point in series.get("data", []):
+            try:
+                ts, kg = point
+                result.append((datetime.fromtimestamp(ts / 1000, tz=timezone.utc), float(kg)))
+            except (TypeError, ValueError):
+                continue
+        result.sort(key=lambda p: p[0], reverse=True)
+        return result
 
     def controller_data(self) -> Optional[ControllerData]:
         """Last data fetched by :meth:`async_get_data` (None before the first fetch)."""

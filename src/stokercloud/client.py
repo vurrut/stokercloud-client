@@ -1,273 +1,306 @@
-"""Stokercloud Client for V2 API."""
-import aiohttp
+"""Async client for the StokerCloud v16 API (the one behind v16.stokercloud.dk).
+
+Only the authenticated (user + password) flow is supported: it yields a token
+with ``credentials == "full"`` which can both read and write.
+
+API notes (reverse engineered from the v16 web app):
+
+* ``POST dataout2/login.php?user=..&password=..`` ->
+  ``{"status":0,"credentials":"full","token":"..."}`` or
+  ``{"status":1,"message":"Bad user or bad password"}``.
+* ``GET dataout2/controllerdata2.php?screen=..&token=..`` -> live data.
+  An invalid/expired token does **not** return 401: it returns HTTP 200 with a
+  demo installation's data and ``weatherdata[0].value == "tokenexpired"``.
+* ``POST dataout2/updatevalue.php?menu=<id>&name=<id>&token=..&value=..`` ->
+  ``{"status":"0","onlineandsaved":1,...}``; a read-only token gets
+  ``{"status":"1","message":"Bad user or password"}``.
+* ``GET dataout2/getmenudata.php?menu=boiler&token=..`` -> setting values with
+  their min/max, e.g. ``{"boiler.temp":{"min":0,"max":85,"val":"70"}}``.
+"""
+from __future__ import annotations
+
 import asyncio
-from typing import Optional
 import logging
+from typing import Any, Optional
+
+import aiohttp
 
 from .controller_data import ControllerData
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_BASE_URL = "https://stokercloud.dk/v16bckbeta/dataout2"
+DEFAULT_TIMEOUT = 30
+
+# Same screen layout the web app requests by default; it controls which
+# boilerdata/hopperdata/weatherdata ids are returned.
+DEFAULT_SCREEN = (
+    "b1,4,b2,5,b3,17,b4,6,b5,12,b6,14,b7,15,b8,16,b9,9,b10,7,"
+    "d1,3,d2,4,d3,4,d4,0,d5,0,d6,0,d7,0,d8,0,d9,0,d10,0,"
+    "h1,2,h2,3,h3,4,h4,7,h5,8,h6,1,h7,0,h8,0,h9,0,h10,0,"
+    "w1,2,w2,3,w3,9,w4,4,w5,5"
+)
+
+BOILER_TEMP = "boiler.temp"
+DHW_TEMP = "hot_water.temp"
+CONTROLLER_START = "misc.start"
+CONTROLLER_STOP = "misc.stop"
+RESET_ALARM = "misc.resetalarm"
+
 
 class StokerCloudError(Exception):
     """Base exception for Stokercloud client."""
-    pass
 
 
 class StokerCloudAuthError(StokerCloudError):
-    """Authentication error."""
-    pass
+    """Wrong credentials or the account has no write access."""
 
 
 class StokerCloudConnectionError(StokerCloudError):
-    """Connection error."""
+    """Network / server problem."""
+
+
+class StokerCloudWriteError(StokerCloudError):
+    """The controller rejected or did not confirm a write."""
+
+
+class _TokenExpired(Exception):
     pass
 
 
+def _is_token_expired(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    weather = data.get("weatherdata")
+    if isinstance(weather, list) and weather and isinstance(weather[0], dict):
+        return weather[0].get("value") == "tokenexpired"
+    return False
+
+
 class Client:
-    """Client for Stokercloud V2 API."""
-    
-    def __init__(self, username: str, session: aiohttp.ClientSession = None, password: str = None):
-        """Initialize the client.
-        
-        Args:
-            username: Stokercloud username
-            session: Optional aiohttp session (will create one if not provided)
-            password: Optional password (required for write operations)
-        """
+    """Client for the StokerCloud v16 API."""
+
+    def __init__(
+        self,
+        username: str,
+        session: Optional[aiohttp.ClientSession] = None,
+        password: Optional[str] = None,
+        *,
+        base_url: str = DEFAULT_BASE_URL,
+        screen: str = DEFAULT_SCREEN,
+        timeout: int = DEFAULT_TIMEOUT,
+    ):
+        if not password:
+            raise StokerCloudAuthError("A password is required")
         self._username = username
         self._password = password
         self._session = session
         self._own_session = False
+        self._base_url = base_url.rstrip("/")
+        self._screen = screen
+        self._timeout = aiohttp.ClientTimeout(total=timeout)
         self._token: Optional[str] = None
-        
-        # Detect API version from first successful call
-        self._api_base = None
-        
-        # Possible API bases (try in order)
-        self._api_bases = [
-            "http://stokercloud.dk/v16bckbeta/dataout2",
-            "http://stokercloud.dk/v2/dataout2",
-        ]
-        
+        self._credentials: Optional[str] = None
+        self._login_lock = asyncio.Lock()
         self._controller_data: Optional[ControllerData] = None
-    
-    async def _ensure_session(self):
-        """Ensure we have an aiohttp session."""
+
+    # ------------------------------------------------------------------ http
+    async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None:
             self._session = aiohttp.ClientSession()
             self._own_session = True
-    
+        return self._session
+
+    async def _request(self, method: str, endpoint: str, params: dict[str, Any]) -> Any:
+        session = await self._ensure_session()
+        url = f"{self._base_url}/{endpoint}"
+        headers = None
+        if method == "POST":
+            headers = {"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
+        try:
+            async with session.request(
+                method, url, params=params, headers=headers, timeout=self._timeout
+            ) as resp:
+                resp.raise_for_status()
+                text = await resp.text()
+        except aiohttp.ClientError as err:
+            raise StokerCloudConnectionError(f"{endpoint}: {err}") from err
+        except asyncio.TimeoutError as err:
+            raise StokerCloudConnectionError(f"{endpoint}: timeout") from err
+        if not text.strip():
+            return {}
+        try:
+            import json
+
+            return json.loads(text)
+        except ValueError as err:
+            raise StokerCloudConnectionError(
+                f"{endpoint}: invalid JSON response: {text[:200]!r}"
+            ) from err
+
+    # ------------------------------------------------------------------ auth
     async def authenticate(self) -> str:
-        """Authenticate and get token.
-        
-        Returns:
-            Authentication token
-            
-        Raises:
-            StokerCloudAuthError: If authentication fails
-            StokerCloudConnectionError: If connection fails
+        """Log in with user + password and return the token.
+
+        Raises :class:`StokerCloudAuthError` for bad credentials or when the
+        account does not get ``full`` (write) credentials.
         """
-        await self._ensure_session()
-        
-        # Try different API bases
-        for api_base in self._api_bases:
-            # Build login URL with password if provided
-            if self._password:
-                login_url = f"{api_base}/login.php?user={self._username}&password={self._password}"
-            else:
-                login_url = f"{api_base}/login.php?user={self._username}"
-            
+        data = await self._request(
+            "POST", "login.php", {"user": self._username, "password": self._password}
+        )
+        if not isinstance(data, dict) or str(data.get("status")) != "0" or not data.get("token"):
+            message = data.get("message") if isinstance(data, dict) else data
+            raise StokerCloudAuthError(f"Login failed: {message}")
+        if data.get("credentials") != "full":
+            raise StokerCloudAuthError(
+                f"Login returned '{data.get('credentials')}' credentials, expected 'full'"
+            )
+        self._token = data["token"]
+        self._credentials = data["credentials"]
+        logger.debug("Authenticated %s (credentials=%s)", self._username, self._credentials)
+        return self._token
+
+    async def _ensure_token(self) -> str:
+        if self._token is None:
+            async with self._login_lock:
+                if self._token is None:
+                    await self.authenticate()
+        assert self._token is not None
+        return self._token
+
+    async def _relogin(self, stale_token: Optional[str]) -> None:
+        async with self._login_lock:
+            # Another coroutine may already have refreshed it
+            if self._token == stale_token:
+                self._token = None
+                await self.authenticate()
+
+    async def _call(self, method: str, endpoint: str, params: dict[str, Any], check) -> Any:
+        """Do an authenticated call, re-logging in once if the token expired."""
+        for attempt in range(2):
+            token = await self._ensure_token()
+            data = await self._request(method, endpoint, {**params, "token": token})
             try:
-                async with self._session.get(login_url, timeout=aiohttp.ClientTimeout(total=30)) as response:
-                    if response.status != 200:
-                        continue
-                    
-                    response.raise_for_status()
-                    
-                    # Token can be JSON or plain text
-                    token_data = await response.text()
-                    token_data = token_data.strip()
-                    
-                    # Try JSON first
-                    try:
-                        import json
-                        token_json = json.loads(token_data)
-                        if isinstance(token_json, dict) and "token" in token_json:
-                            self._token = token_json["token"]
-                        else:
-                            self._token = token_data
-                    except json.JSONDecodeError:
-                        self._token = token_data
-                    
-                    if self._token and len(self._token) >= 10:
-                        self._api_base = api_base
-                        auth_type = "with password" if self._password else "without password (read-only)"
-                        logger.debug(f"Successfully authenticated {auth_type} using {api_base}")
-                        logger.debug(f"Token: {self._token[:10]}...")
-                        return self._token
-                        
-            except Exception as e:
-                logger.debug(f"Failed to authenticate with {api_base}: {e}")
-                continue
-        
-        raise StokerCloudAuthError("Could not authenticate with any API version")
-    
+                return check(data)
+            except _TokenExpired:
+                if attempt:
+                    raise StokerCloudAuthError(f"{endpoint}: token rejected after re-login")
+                logger.debug("Token expired calling %s, logging in again", endpoint)
+                await self._relogin(token)
+        raise AssertionError("unreachable")
+
+    # ------------------------------------------------------------------ read
     async def async_get_data(self) -> dict:
-        """Get data from Stokercloud.
-        
-        Returns:
-            Dictionary with all system data
-            
-        Raises:
-            StokerCloudAuthError: If authentication fails
-            StokerCloudConnectionError: If connection fails
-        """
-        await self._ensure_session()
-        
-        # Authenticate if needed
-        if not self._token or not self._api_base:
-            await self.authenticate()
-        
-        try:
-            data_url = f"{self._api_base}/controllerdata2.php?token={self._token}"
-            async with self._session.get(data_url, timeout=aiohttp.ClientTimeout(total=30)) as response:
-                if response.status in (401, 403):
-                    # Token expired, re-authenticate
-                    logger.info("Token expired, re-authenticating...")
-                    await self.authenticate()
-                    data_url = f"{self._api_base}/controllerdata2.php?token={self._token}"
-                    async with self._session.get(data_url, timeout=aiohttp.ClientTimeout(total=30)) as retry_response:
-                        retry_response.raise_for_status()
-                        data = await retry_response.json()
-                        self._controller_data = ControllerData(data)
-                        return data
-                
-                response.raise_for_status()
-                data = await response.json()
-                self._controller_data = ControllerData(data)
-                return data
-                
-        except aiohttp.ClientError as e:
-            raise StokerCloudConnectionError(f"Error fetching data: {e}") from e
-        except asyncio.TimeoutError as e:
-            raise StokerCloudConnectionError("Connection timeout") from e
-    
-    async def async_set_value(self, menu: str, name: str, value: float) -> bool:
-        """Set a value on the controller.
-        
-        Args:
-            menu: Menu identifier (e.g., 'boiler.temp', 'dhw.temp')
-            name: Name identifier (usually same as menu)
-            value: Value to set (will be converted to int for temperatures)
-            
-        Returns:
-            True if successful
-            
-        Raises:
-            StokerCloudAuthError: If authentication fails
-            StokerCloudConnectionError: If connection fails
-        """
-        await self._ensure_session()
-        
-        # Authenticate if needed
-        if not self._token or not self._api_base:
-            await self.authenticate()
-        
-        try:
-            update_url = f"{self._api_base}/updatevalue.php"
-            
-            # Convert to int if it's a temperature setting
-            if 'temp' in menu.lower():
-                value = int(round(value))
-            
-            params = {
-                "menu": menu,
-                "name": name,
-                "token": self._token,
-                "value": str(value)
-            }
-            
-            logger.info(f"Setting {menu} to {value}")
-            
-            async with self._session.get(update_url, params=params, timeout=aiohttp.ClientTimeout(total=30)) as response:
-                if response.status in (401, 403):
-                    # Token expired, re-authenticate and retry
-                    logger.info("Token expired, re-authenticating...")
-                    await self.authenticate()
-                    params["token"] = self._token
-                    async with self._session.get(update_url, params=params, timeout=aiohttp.ClientTimeout(total=30)) as retry_response:
-                        retry_response.raise_for_status()
-                        result = await retry_response.text()
-                        logger.debug(f"Set value response: {result}")
-                        return True
-                
-                response.raise_for_status()
-                result = await response.text()  # Fixed: was retry_response
-                logger.debug(f"Set value response: {result}")
-                return True
-                
-        except aiohttp.ClientError as e:
-            raise StokerCloudConnectionError(f"Error setting value: {e}") from e
-        except asyncio.TimeoutError as e:
-            raise StokerCloudConnectionError("Connection timeout") from e
-    
-    async def async_set_boiler_temp(self, temperature: float) -> bool:
-        """Set boiler target temperature.
-        
-        Args:
-            temperature: Target temperature in Celsius
-            
-        Returns:
-            True if successful
-        """
-        return await self.async_set_value("boiler.temp", "boiler.temp", temperature)
-    
-    async def async_set_dhw_temp(self, temperature: float) -> bool:
-        """Set DHW (hot water) target temperature.
-        
-        Args:
-            temperature: Target temperature in Celsius
-            
-        Returns:
-            True if successful
-        """
-        return await self.async_set_value("dhw.temp", "dhw.temp", temperature)
-    
-    def controller_data(self) -> Optional[ControllerData]:
-        """Get the controller data synchronously (for compatibility).
-        
-        This should be called after async_get_data() has been called.
-        For new code, prefer using async_get_data() directly.
-        """
-        if self._controller_data is None:
-            # For backwards compatibility, try to fetch synchronously
-            # This is not ideal but maintains compatibility with old code
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    # Can't do sync call in running loop
-                    logger.warning("controller_data() called in async context, returning cached data")
-                    return self._controller_data
-                else:
-                    loop.run_until_complete(self.async_get_data())
-            except Exception as e:
-                logger.error(f"Error fetching data: {e}")
-                return None
-        
+        """Fetch live controller data (also cached for :meth:`controller_data`)."""
+
+        def check(data):
+            if _is_token_expired(data):
+                raise _TokenExpired
+            if not isinstance(data, dict) or "miscdata" not in data:
+                raise StokerCloudConnectionError(f"Unexpected controller data: {str(data)[:200]}")
+            return data
+
+        data = await self._call(
+            "GET", "controllerdata2.php", {"screen": self._screen}, check
+        )
+        self._controller_data = ControllerData(data)
+        return data
+
+    async def async_get_controller_data(self) -> ControllerData:
+        await self.async_get_data()
+        assert self._controller_data is not None
         return self._controller_data
-    
-    async def close(self):
-        """Close the client session if we own it."""
+
+    async def async_get_menu(self, menu: str) -> dict:
+        """Return a settings menu, e.g. ``boiler`` or ``hot_water``.
+
+        Result maps field id -> ``{"min", "max", "factor", "val"}``.
+        """
+
+        def check(data):
+            if _is_token_expired(data):
+                raise _TokenExpired
+            if not isinstance(data, dict):
+                raise StokerCloudConnectionError(f"Unexpected menu data: {str(data)[:200]}")
+            return data
+
+        return await self._call("GET", "getmenudata.php", {"menu": menu}, check)
+
+    def controller_data(self) -> Optional[ControllerData]:
+        """Last data fetched by :meth:`async_get_data` (None before the first fetch)."""
+        return self._controller_data
+
+    # ------------------------------------------------------------------ write
+    async def async_set_value(self, field: str, value: Any, *, menu: Optional[str] = "") -> dict:
+        """Write a controller setting, e.g. ``async_set_value("boiler.temp", 70)``.
+
+        ``menu`` defaults to ``field`` (that is what the web app sends). Pass
+        ``menu=None`` to omit it (used by the reset-alarm action).
+        Returns the server response; raises :class:`StokerCloudWriteError`
+        if the controller did not confirm the change.
+        """
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        params: dict[str, Any] = {"name": field, "value": str(value)}
+        if menu is not None:
+            params["menu"] = menu or field
+
+        def check(data):
+            if _is_token_expired(data):
+                raise _TokenExpired
+            if not isinstance(data, dict) or "status" not in data:
+                raise StokerCloudWriteError(f"Unexpected write response: {str(data)[:200]}")
+            if str(data.get("status")) != "0":
+                msg = data.get("message", "")
+                if "password" in str(msg).lower():
+                    # Read-only/expired session: try a fresh full login once
+                    raise _TokenExpired
+                raise StokerCloudWriteError(f"Write {field}={value} rejected: {msg}")
+            return data
+
+        logger.info("Setting %s to %s", field, value)
+        data = await self._call("POST", "updatevalue.php", params, check)
+        if not data.get("onlineandsaved"):
+            # Accepted by the cloud but the boiler is offline; it will be
+            # applied when it reconnects.
+            logger.warning("Write %s=%s queued but controller not online: %s", field, value, data)
+        return data
+
+    async def async_set_boiler_temp(self, temperature: float) -> dict:
+        """Set the wanted boiler temperature (°C)."""
+        return await self.async_set_value(BOILER_TEMP, int(round(temperature)))
+
+    async def async_set_dhw_temp(self, temperature: float) -> dict:
+        """Set the wanted hot water (DHW) temperature (°C)."""
+        return await self.async_set_value(DHW_TEMP, int(round(temperature)))
+
+    async def async_turn_on(self) -> dict:
+        """Start the burner (same as the web app's on/off button)."""
+        return await self.async_set_value(CONTROLLER_START, 1)
+
+    async def async_turn_off(self) -> dict:
+        """Stop the burner."""
+        return await self.async_set_value(CONTROLLER_STOP, 1)
+
+    async def async_reset_alarm(self) -> dict:
+        """Reset an active alarm."""
+        return await self.async_set_value(RESET_ALARM, 1, menu=None)
+
+    # ------------------------------------------------------------------ misc
+    async def close(self) -> None:
+        """Close the HTTP session if this client created it."""
         if self._own_session and self._session:
             await self._session.close()
-    
+            self._session = None
+
     @property
     def username(self) -> str:
-        """Get username."""
         return self._username
-    
+
     @property
     def is_authenticated(self) -> bool:
-        """Check if authenticated."""
         return self._token is not None
+
+    @property
+    def can_write(self) -> bool:
+        return self._credentials == "full"

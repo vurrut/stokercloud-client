@@ -5,10 +5,10 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setuptools.setup(
     name="stokercloud",  # Note: changed from stokercloud-client to stokercloud for import
-    version="2.0.2",  # Updated version
+    version="3.0.0",
     author="vurrut",
     author_email="calvoredondo@gmail.com",
-    description="Python stokercloud client for V2 API",
+    description="Async client for the StokerCloud v16 API",
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/vurrut/stokercloud-client",
